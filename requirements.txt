@@ -18,6 +18,13 @@ openai>=1.30.0             # OpenAI Python SDK — structured outputs, streaming
 # --- Utilities ---
 python-dotenv>=1.0.0
 
+# --- Market data ---
+# yfinance is the offline-friendly choice for a take-home — free, no API key.
+# YFinanceProvider in src/market_data/provider.py wraps it; OfflineProvider is
+# used in tests so CI never touches the network. Production should swap to a
+# paid feed behind the same MarketDataProvider Protocol.
+yfinance>=0.2.40
+
 # --- Testing ---
 pytest>=8.2.0
 pytest-asyncio>=0.23.0
