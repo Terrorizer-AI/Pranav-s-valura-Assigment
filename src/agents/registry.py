@@ -32,18 +32,24 @@ async def get_agent_stream(
     llm=None,
     provider=None,
 ) -> AsyncIterator[dict]:
-    """Resolve an agent by name and start its stream."""
-    impl = AGENT_REGISTRY.get(agent)
-    if impl is portfolio_health.stream:
-        async for event in portfolio_health.stream(
-            user=user or UserContext(user_id="anonymous"),
-            intent=intent,
-            entities=entities,
-            llm=llm,
-            provider=provider,
-        ):
-            yield event
-        return
+    """Resolve an agent by name and start its stream.
+
+    Resolves the streamer attribute at *call time* (not import time) so
+    monkey-patching `portfolio_health.stream` in tests takes effect.
+    """
+    if agent in AGENT_REGISTRY:
+        # Re-resolve from the module to pick up monkey-patches.
+        if agent == "portfolio_health":
+            stream_fn = portfolio_health.stream
+            async for event in stream_fn(
+                user=user or UserContext(user_id="anonymous"),
+                intent=intent,
+                entities=entities,
+                llm=llm,
+                provider=provider,
+            ):
+                yield event
+            return
 
     # Fall through to stub for everything else.
     async for event in stub.stream(
