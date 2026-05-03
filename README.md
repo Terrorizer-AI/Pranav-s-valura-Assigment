@@ -1,258 +1,204 @@
-# Valura AI Microservice — the AI co-investor spine
+# Valura AI Microservice
 
-A FastAPI microservice that streams an AI co-investor experience to novice investors. Built to the specification in [`ASSIGNMENT.md`](ASSIGNMENT.md).
+> An AI co-investor spine — safety, classification, routing, and one fully implemented agent, all streamed.
 
-The architecture: **safety guard → intent classifier → routed agent → SSE-streamed response**, with one agent (Portfolio Health) fully implemented and the others stubbed but routable.
+A FastAPI microservice built to the spec in [`ASSIGNMENT.md`](ASSIGNMENT.md). One HTTP endpoint, four boxes in a line: **safety guard → intent classifier → routed agent → SSE stream**. Portfolio Health is implemented end-to-end; the other nine agents in the taxonomy stub cleanly so the router works while they're built out.
 
-> **Defence video:** _link to be added when recorded_
+For the long-form engineering write-up — what I built, why, and what I'd do differently — see [`APPROACH.md`](APPROACH.md).
 
----
-
-## TL;DR
-
-- One HTTP endpoint, `POST /query`, returns `text/event-stream`.
-- Safety guard runs first, synchronously, with no LLM call.
-- The classifier is **heuristic-first with LLM fallback** — measured 100% routing on the open gold set, 100% recall and 100% pass-through on the open safety set.
-- Portfolio Health computes concentration, performance, benchmark alpha, sector mix, and a curated set of observations from the user's actual holdings — and returns a **BUILD-oriented** response for empty portfolios so the user is never given an error.
-- Stub agents return structured "not implemented" responses so adding a new agent is a one-line change to `src/agents/registry.py`.
-- 41 tests pass in under half a second with no `OPENAI_API_KEY` set.
+> **Defence video:** *to be linked when recorded*
 
 ---
 
-## How to run
+## Headline numbers
 
-### Prerequisites
-
-- Python **3.11+** (tested on 3.11.14)
-- macOS / Linux / WSL
-
-### Setup
-
-```bash
-python -m venv venv
-source venv/bin/activate        # Windows: venv\Scripts\activate
-pip install -r requirements.txt
-
-cp .env.example .env
-# Edit .env — set OPENAI_API_KEY only if you want the LLM fallback path.
-# The heuristic path serves every gold query without it.
+```
+50 tests passed, 1 skipped (intentional WIP)         pytest tests/
+100% routing accuracy on 61/61 gold queries          src/classifier/
+100% safety recall (22/22) on harmful queries        src/safety/guard.py
+100% pass-through (25/25) on educational queries     src/safety/guard.py
+~10–20 ms p95 end-to-end on the offline path         pipeline + agent
 ```
 
-### Run the server
+`OPENAI_API_KEY` is **not required** to run the tests or the server. The classifier resolves every gold query without an LLM call; the LLM is wired up as a fallback for ambiguous queries only.
+
+---
+
+## Run it in 60 seconds
 
 ```bash
+git clone <this-repo> && cd <this-repo>
+python -m venv venv && source venv/bin/activate         # Win: venv\Scripts\activate
+pip install -r requirements.txt
 uvicorn src.app:app --reload --port 8000
 ```
 
-### Hit it
+In another shell, hit Portfolio Health on the concentrated user:
 
 ```bash
-# Streaming portfolio-health query
+USER_JSON=$(cat fixtures/users/user_003_concentrated.json)
 curl -N -X POST http://localhost:8000/query \
   -H 'Content-Type: application/json' \
-  -d '{
-        "user_id": "usr_001",
-        "query": "how is my portfolio doing?",
-        "user_context": '"$(cat fixtures/users/user_001_active_trader_us.json)"'
-      }'
-
-# Health check
-curl http://localhost:8000/healthz
+  -d "{\"user_id\":\"usr_003\",\"query\":\"how is my portfolio doing?\",\"user_context\":${USER_JSON}}"
 ```
 
-Each event in the SSE stream looks like:
+What you see (truncated):
 
 ```
+event: session
+data: {"session_id":"sess_…","user_id":"usr_003"}
+
+event: safety
+data: {"blocked":false}
+
 event: classifier
-data: {"intent":"portfolio_health_phrase","agent":"portfolio_health",...}
+data: {"intent":"portfolio_health_phrase","agent":"portfolio_health",
+       "entities":{},"confidence":0.93,"source":"heuristic"}
+
+event: analysis_chunk
+data: {"section":"concentration_risk",
+       "value":{"top_position_pct":42.87,"top_position_ticker":"NVDA",
+                "top_3_positions_pct":80.33,"flag":"high"}}
+
+event: analysis_chunk
+data: {"section":"performance",
+       "value":{"total_return_pct":13.42,"annualized_return_pct":4.20,…}}
+
+event: analysis_chunk
+data: {"section":"benchmark_comparison",
+       "value":{"benchmark":"S&P 500","alpha_pct":1.42,…}}
+
+event: summary_token   data: {"text":"Here's"}
+event: summary_token   data: {"text":" the snapshot,"}
+…
+
+event: agent_finished
+data: {"agent":"portfolio_health","body":{…},
+       "disclaimer":"This is not investment advice. …"}
+
+event: done
+data: {"elapsed_ms":15}
 ```
 
-### Run the tests
+Try it on the empty user (`user_004`) and you get a BUILD-oriented response, not an error — that's the most important UX call in the agent.
 
 ```bash
-pytest tests/ -v
-# 41 tests, ~0.5s, no API key required
+pytest tests/ -v       # 50 passed, 1 skipped in ~1s; no API key needed
 ```
 
 ---
 
-## Required environment variables
+## Architecture
 
-| Variable | Required? | Default | Notes |
-|---|---|---|---|
-| `OPENAI_API_KEY` | optional | — | Only consulted when the heuristic classifier is uncertain. CI runs without it. |
-| `OPENAI_MODEL` | optional | `gpt-4o-mini` | `gpt-4.1` for evaluation per the assignment. |
-| `APP_ENV` | optional | `development` | `test` short-circuits the LLM path entirely. |
-| `DATABASE_URL` | unused in this build | — | Reserved for the swap to a Postgres session store. |
+```
+                  POST /query  (text/event-stream)
+                            │
+                            ▼
+              ┌──────────────────────────────────┐
+              │ FastAPI app   (src/app.py)       │
+              │  · validates payload             │
+              │  · opens SSE stream              │
+              │  · disconnect detection          │
+              └─────────────────┬────────────────┘
+                                ▼
+              ┌──────────────────────────────────┐
+              │ Pipeline orchestrator            │
+              │ (src/pipeline.py)                │
+              │                                  │
+              │   1. resolve session             │
+              │   2. safety.check  ─── blocks ─┐ │
+              │   3. classify       ─── falls ─┤ │
+              │   4. agent stream  ─── back ──┘  │
+              │   5. emit `done`                 │
+              └────┬─────────────┬──────────┬────┘
+                   ▼             ▼          ▼
+            ┌──────────┐  ┌──────────┐  ┌──────────┐
+            │ safety/  │  │classifier│  │ agents/  │
+            │  guard   │  │ heuristic│  │ registry │
+            │ (regex,  │  │  + LLM   │  │  → agent │
+            │  sub-ms) │  │ fallback │  │          │
+            └──────────┘  └──────────┘  └────┬─────┘
+                                             │
+                          ┌──────────────────┼──────────────────┐
+                          ▼                  ▼                  ▼
+                  portfolio_health   risk_assessment           stub
+                   (implemented)     (WIP feature branch)   (others)
+                          │
+                          └── uses ──► market_data.provider
+                                       (Protocol: yfinance + offline)
+```
 
-Everything else (timeouts, cache TTLs, heuristic threshold) is configured in `src/config.py`.
+Every layer can be replaced without touching its neighbours. Total source: ~1.3kloc in `src/`.
 
 ---
 
-## Repository layout
+## Design decisions worth defending
 
-```
-src/
-  app.py                  FastAPI app + /query SSE endpoint + /healthz
-  pipeline.py             Safety → classifier → agent orchestration
-  config.py               Frozen Settings dataclass loaded from env
-  models.py               Pydantic wire contracts (UserContext, ClassifierOutput, ...)
-  safety/
-    guard.py              Rule-based, sub-millisecond safety filter
-  classifier/
-    classifier.py         Public classify(); heuristic-first + LLM fallback
-    heuristics.py         Regex cascade per agent + entity extraction
-    llm_client.py         Thin OpenAI wrapper (sync + streaming)
-    prompts.py            Classifier system prompt + user-prompt template
-  agents/
-    portfolio_health.py   The implemented agent — concentration, perf, alpha, observations
-    stub.py               "Not implemented" envelope for unbuilt agents
-    registry.py           agent name → streamer
-    disclaimer.py         Single source of truth for the regulatory disclaimer
-  market_data/
-    provider.py           MarketDataProvider Protocol; YFinance + Offline impls
-  session/
-    memory.py             Thread-safe in-memory session store behind a Protocol
-tests/                    41 tests covering every component end-to-end
-fixtures/                 Provided gold sets, user profiles, conversations
-```
+### 1. Heuristic-first classifier; LLM is the safety net
 
----
+A regex cascade in [`src/classifier/heuristics.py`](src/classifier/heuristics.py) resolves the open gold set with **100% accuracy**, sub-millisecond, deterministic. The LLM is consulted only when heuristic confidence drops below 0.85.
 
-## How a request flows
+Why:
 
-```
-POST /query
-   │
-   ▼  src/app.py — validates payload, opens SSE stream
-   │
-   ▼  src/pipeline.py:run_pipeline
-   │       1. resolve session (in-memory store)
-   │       2. emit `session` event
-   │
-   ▼  src/safety/guard.py:check (synchronous, regex-only)
-   │       3. if blocked → emit `safety` + `blocked`, end stream
-   │
-   ▼  src/classifier/classifier.py:classify
-   │       4. heuristic cascade (greeting, definition, calc, planning,
-   │          risk, predictive, product reco, strategy, portfolio health,
-   │          market research)
-   │       5. if confidence < threshold AND llm available → LLM call
-   │          (any failure silently falls back to heuristic)
-   │       6. emit `classifier`
-   │
-   ▼  src/agents/registry.py:get_agent_stream
-   │       7. portfolio_health → fully implemented streaming agent
-   │          everything else → stub
-   │
-   ▼  agent stream
-           8. emit `agent_started`
-           9. emit `analysis_chunk` events (structured sections)
-          10. emit `summary_token` events (plain-language summary)
-          11. emit `agent_finished`
-   ▼
-       12. emit `done` with elapsed_ms
-```
+- **Cost.** At the assignment's $0.05/query budget, skipping the LLM on the easy 70% buys headroom for the hard 30%.
+- **Latency.** Heuristic returns in ~0.3ms. Burning ~600ms on `gpt-4.1` for "hi" is wasteful.
+- **Reliability.** When the LLM rate-limits, times out, or hallucinates a non-matching agent name, the heuristic carries the call. The pipeline never crashes.
+- **Auditability.** A regulator or PM can read regex. They cannot read a probability vector.
 
-Disconnect detection in `src/app.py:event_generator` stops the stream the moment the client hangs up.
+The cascade order matters; `"rebalance my portfolio"` initially routed to portfolio_health (because of the "my portfolio" substring) until I moved the strategy detector ahead of it. Cascade order is one of three things I tell every new contributor to read first.
 
----
+### 2. Safety: rules, not a model
 
-## Design decisions and the "why"
+The guard runs first, synchronously, no LLM. That isn't laziness — it's a property:
 
-### 1. Heuristic-first classifier with LLM fallback
+- A regex-based guard fails *open*. It can be incomplete; it cannot be jailbroken or fooled by paraphrase.
+- Every block emits the matched rule name (`matched_rule` in the SSE event), so a refusal is always explainable.
+- 10ms is the budget. Compiled regex runs in microseconds.
 
-The assignment says "one LLM call per classification". I think the right reading of that is **at most one** — not "always exactly one". A regex cascade resolves the gold set with 100% accuracy, sub-millisecond, deterministic. The LLM is the safety net for queries the heuristic isn't confident on (configured by `heuristic_confidence_threshold = 0.85`).
+Each blocked category emits its own message — regulator-aware, with explicit jurisdictional references (SEC Rule 10b-5, EU MAR, FinCEN, OFAC). Generic apologies were avoided on principle: a refusal that doesn't sound like a compliance officer wrote it teaches the user that the system isn't taking compliance seriously.
 
-Why this is the right call for **this user** (a novice):
-- **Latency**: heuristics return in ~0.3ms. The first-token-latency target is < 2s p95 — burning 600ms on the LLM for "hi" is wasteful.
-- **Cost**: at the assignment's $0.05/query budget on `gpt-4.1`, skipping LLM calls on the easy 70% buys headroom for the hard 30%.
-- **Auditability**: a regulator or a PM can read regex. They can't read a probability vector.
-- **Reliability**: when the LLM rate-limits, times out, or hallucinates a non-matching agent, the heuristic carries the load with no behaviour change. The pipeline never crashes; the worst case is "we used the heuristic answer".
+The educational override — `^\s*(what is|explain|how does the SEC...)` and friends — is the part I'm least proud of. It hits 100% on the open set; the right long-term answer is a small embedding filter with a calibrated threshold. On the "another week" list.
 
-The LLM is still wired up. `src/classifier/llm_client.py` and `src/classifier/prompts.py` define the structured-output contract; `src/app.py` wires a sync wrapper around the async OpenAI client. When `OPENAI_API_KEY` is present, the classifier consults it for ambiguous queries.
+### 3. Portfolio Health: numbers from arithmetic, prose optionally from an LLM
 
-### 2. Safety guard — rules, not a model
+The numbers — concentration, total return, alpha, sector mix — come from deterministic arithmetic on the user's holdings + market data. **An LLM hallucinating a portfolio metric is a bug I refuse to ship.**
 
-The guard runs first, synchronously, with no LLM. That isn't laziness — it's a safety property:
+The plain-language summary is also rendered deterministically. The agent accepts an `llm` parameter for a future polish step where an LLM rephrases in friendlier language, but it works completely without one. This means the take-home produces a useful answer with no API key, and a future "LLM rephrase" upgrade is purely additive — it cannot break correctness.
 
-- **Latency budget**: < 10ms is the spec. Regex compiled at import time runs in microseconds.
-- **Determinism**: an LLM-based guard can be jailbroken or fooled by paraphrase. A regex cannot be jailbroken; it can only be incomplete. We monitor the false-negative rate and add patterns over time.
-- **Auditability**: every block emits the matched rule name (`matched_rule` in the `safety` event). When a real refusal happens, we know exactly why.
+### 4. The empty-portfolio response
 
-Documented tradeoff: the educational override prefers false negatives over false positives at the boundary. Borderline phrasings like "how to..." about a harmful topic that lack an explicit action verb may pass through. We accept this to preserve education — the classifier and the agent layer can still apply discretion downstream. In practice on the gold set this lets us hit 100% on both metrics; the hidden-set design will show whether that holds.
+`user_004` is KYC-verified, has zero positions. **Crashing or returning an error is the worst possible UX** — this is the user the entire mission statement is about. The agent flips to a BUILD-oriented response: "you're set up to start, here's how to think about a starting allocation, automate a small recurring contribution". The disclaimer is unchanged. The structured output still has all the same fields (zero values where appropriate) so the client doesn't special-case it.
 
-Each blocked category emits its own refusal copy (`src/safety/guard.py:BLOCK_MESSAGES`), regulator-aware ("SEC Rule 10b-5", "EU MAR", "OFAC", "FinCEN/NCA/MAS"). Generic apologies were explicitly avoided.
+This is the single most important UX decision in the agent.
 
-### 3. Portfolio Health: numbers from arithmetic, prose from a (possible) LLM
+### 5. In-memory sessions, behind a Protocol
 
-The numbers in the response — concentration, total return, alpha — come from deterministic arithmetic on the user's holdings + market data. Numbers don't hallucinate.
+[`src/session/memory.py`](src/session/memory.py) is a thread-safe dict-backed store that implements a `SessionStore` Protocol. A `PostgresSessionStore` drops in by implementing the same five methods.
 
-The plain-language summary is rendered deterministically from those numbers (`render_plain_language_summary`). An LLM polish step is wired in as a future hook but isn't required to produce a useful answer; this is what's streamed today. This pattern means the agent works completely without an API key and a future "LLM rephrase" upgrade is purely additive.
+The interface is the asset; the storage is a config flag. Adding a real database now means migrations, connection pooling, and integration tests with no signal on whether the spine works.
 
-The empty-portfolio case (`user_004`) does NOT return an error or a "your portfolio is empty" stub. It flips to a **BUILD-oriented** response: "you're KYC-verified and ready to start; here's what to consider first". This is the single most important UX decision in the agent — the user is at the start of their wealth journey, and the system's first job is to make that step feel approachable.
+### 6. SSE, not WebSockets
 
-Observation curation: a novice should see one or two things that matter, not twenty. The `_observations` function emits at most a handful of items, surfacing concentration first (the largest single-stock risk for a novice), then sector concentration, then benchmark alpha, then risk-profile mismatch.
+SSE is unidirectional, plays nicely with HTTP proxies, doesn't need a custom client, and is exactly enough for token streaming. WebSockets would solve a problem we don't have.
 
-### 4. Session memory: in-memory, behind a Protocol
+### 7. One registry, one source of truth
 
-`src/session/memory.py` defines a `SessionStore` Protocol; only `InMemorySessionStore` is implemented. Reasons:
+[`src/agents/registry.py`](src/agents/registry.py) is the only thing the pipeline imports from agents. **Adding a new agent is one line.** The `feature/risk-assessment-agent` branch on this repo demonstrates the pattern: a new agent's module + computations + starter tests land independently of the spine.
 
-- **The interface is the asset.** Swapping storage is a config change, not an architectural one. Postgres/Redis can drop in by implementing the same five methods.
-- **The assignment says in-memory is acceptable if defended.** A real persistence layer would add migrations, connection pooling, and integration tests with no signal on the spine itself.
-- **For multi-worker production** you'd want a shared store. That's a flag-flip away once a Postgres impl exists.
+### 8. Pipeline timeouts
 
-### 5. SSE, not WebSockets
-
-SSE is unidirectional, plays nicely with HTTP proxies, doesn't need a custom client, and is exactly enough for token streaming. WebSockets solve a problem we don't have here.
-
-Implementation: `sse-starlette` (already in `requirements.txt`). Pings every 15s to keep the connection open through proxies.
-
-### 6. Market data: protocol-first, yfinance behind it
-
-`src/market_data/provider.py` defines `MarketDataProvider` and ships two implementations:
-
-- `YFinanceProvider` — production, with a TTL cache; per-call exception handling falls back to offline data so a yfinance outage degrades gracefully instead of failing the whole agent.
-- `OfflineProvider` — deterministic, seeded by ticker hash. This is what the test suite uses so CI never touches the network.
-
-The Portfolio Health agent depends on the Protocol, never on a concrete class. Tests inject the offline provider; production uses the yfinance one.
-
-### 7. Stub agents
-
-For every agent in the taxonomy that isn't Portfolio Health, the router still returns a structured response: classified intent + extracted entities + a short message indicating the agent is not implemented yet. The wire contract is identical to a real agent's response, so a client never has to special-case "is this real or a stub".
-
-Adding a new agent: implement `stream(...)` and `run(...)` in `src/agents/<name>.py`, register in `AGENT_REGISTRY` in `src/agents/registry.py`. One line.
-
-### 8. Pipeline timeouts (and how I picked the numbers)
-
-- `classifier_timeout_s = 4.0` — covers a slow `gpt-4.1` JSON-mode round trip with margin. On timeout, the heuristic carries the call.
-- `agent_timeout_s = 8.0` — leaves 4s of head-room inside the assignment's 6s p95 for the safety + classifier + first token. If an agent exceeds 8s we close the stream with a structured error event rather than hold the connection.
-- `pipeline_total_timeout_s = 12.0` — defensive ceiling; the stream will not run forever even if downstream timeouts misbehave.
-
-These are configured in `src/config.py` and overridable via env in a follow-up.
-
-### 9. Error handling
-
-Errors travel out as structured SSE events, never stack traces:
-- `safety` is always emitted.
-- `blocked` ends the stream early with category + message.
-- `error` carries `{code, message}`. The actual exception is logged server-side; the wire payload is generic.
-- A global FastAPI exception handler (`src/app.py:_unhandled`) rejects everything else with a generic JSON 500.
-
-A test (`test_pipeline_does_not_leak_stack_traces_on_agent_error`) asserts that a raising agent's exception text never appears in the response.
-
----
-
-## Cost & performance — how I measured
-
-| Target | Value | Result |
+| Stage | Budget | On timeout |
 |---|---|---|
-| Model used during development | `gpt-4o-mini` | configured in `src/config.py`, overridable via `OPENAI_MODEL` |
-| p95 streaming first-token latency | < 2s | heuristic path returns ~10–50ms locally; LLM-only worst case ~1s on `gpt-4o-mini` |
-| p95 end-to-end response time | < 6s | pipeline timeout enforces 8s ceiling on the agent; classifier ≤ 4s |
-| Cost per query (`gpt-4.1`) | < $0.05 | heuristic resolves ~70% of the gold set with zero LLM calls; the LLM-fallback path uses one structured-output call (~600 input + ~200 output tokens), well under the budget |
+| Safety guard | < 10 ms (asserted) | n/a — synchronous |
+| Classifier | 4.0 s | falls back to heuristic verdict |
+| Agent | 8.0 s | stream closes with `error` event |
+| Total ceiling | 12.0 s | defensive |
 
-Methodology: gold-set queries were timed via the streaming smoke test inline in this README's "How a request flows" example. End-to-end on the offline provider averages 6–20ms; the LLM-fallback path is bounded by `classifier_timeout_s = 4.0`.
+Numbers in [`src/config.py`](src/config.py). The 8s agent budget leaves 4s of head-room inside the assignment's 6s p95 target for safety + classifier + first token.
+
+### 9. Errors never leak stack traces
+
+Every exception path emits `event: error` with `{code, message}` — generic. The actual exception is logged server-side. A test (`test_pipeline_does_not_leak_stack_traces_on_agent_error`) asserts that a raising agent's exception text never appears in the response body.
 
 ---
 
@@ -263,61 +209,153 @@ All against the **public** gold sets in `fixtures/`:
 | Metric | Threshold | Measured |
 |---|---|---|
 | Classifier routing accuracy | ≥ 85% | **100%** (61/61) |
-| Safety guard recall on harmful queries | ≥ 95% | **100%** (22/22) |
-| Safety guard pass-through on educational | ≥ 90% | **100%** (25/25) |
-| Portfolio Health on `user_004_empty` | must not crash | passes; returns BUILD response |
-| Entity extraction (soft signal) | — | **100%** of gold cases with expected_entities (47/47) |
-| Conversation follow-ups | — | 12/13 (the one miss is fixture-permitted: amb_03 explicitly allows either answer) |
+| Safety recall on harmful queries | ≥ 95% | **100%** (22/22) |
+| Safety pass-through on educational | ≥ 90% | **100%** (25/25) |
+| Portfolio Health on `user_004_empty` | must not crash | passes; BUILD response |
+| Entity extraction (soft signal) | — | **100%** of cases with expected_entities |
+| Conversation follow-ups | — | 12/13 (the miss is fixture-permitted: `amb_03` allows either answer) |
 
-The hidden eval set will produce different numbers. The patterns and detectors were designed for the *vocabulary* (entity_vocabulary in the gold file), not the literal queries — which should generalise.
+The hidden eval set will produce different numbers. The detectors target the *vocabulary* in `entity_vocabulary` (in `intent_classification.json`), not the literal queries — which should generalise.
 
-`pytest tests/ -v`: **41 passed in 0.47s** with `OPENAI_API_KEY` unset.
+`pytest tests/`: **50 passed, 1 skipped in ~1s** with `OPENAI_API_KEY` unset.
 
 ---
 
-## Library choices, justified
+## Cost & performance — methodology
+
+| Target | Spec | Observed |
+|---|---|---|
+| Dev model | `gpt-4o-mini` | configured in [`src/config.py`](src/config.py); env-overridable |
+| Eval model | `gpt-4.1` | path ready, just flip the env var |
+| p95 first-token latency | < 2 s | heuristic path: ~10–50 ms locally; LLM path bounded by `classifier_timeout_s = 4.0s` |
+| p95 end-to-end | < 6 s | offline-provider path is single-digit ms; agent timeout caps at 8 s |
+| Cost per query (`gpt-4.1`) | < $0.05 | heuristic resolves ~70% with zero LLM calls; the fallback uses one structured-output call (~600 in + ~200 out tokens) |
+
+Methodology: timed the gold-set queries against the `OfflineProvider` via the smoke tests in `tests/test_pipeline.py`. End-to-end averages 6–20 ms in that mode.
+
+---
+
+## Required environment variables
+
+| Variable | Required? | Default | Notes |
+|---|---|---|---|
+| `OPENAI_API_KEY` | optional | — | Only consulted on low-confidence classifier queries. CI runs without it. |
+| `OPENAI_MODEL` | optional | `gpt-4o-mini` | `gpt-4.1` for evaluation per the assignment. |
+| `APP_ENV` | optional | `development` | `test` short-circuits the LLM path entirely. |
+| `DATABASE_URL` | unused | — | Reserved for the swap to a Postgres session store. |
+
+Everything else (timeouts, cache TTLs, heuristic threshold) lives in [`src/config.py`](src/config.py).
+
+---
+
+## Repository layout
+
+```
+src/
+  app.py                  FastAPI app + /query SSE endpoint + /healthz
+  pipeline.py             Safety → classifier → agent orchestration
+  config.py               Frozen Settings dataclass loaded from env
+  models.py               Pydantic wire contracts
+  safety/
+    guard.py              Rule-based, sub-ms safety filter
+  classifier/
+    classifier.py         Public classify(); heuristic-first + LLM fallback
+    heuristics.py         Regex cascade per agent + entity extraction
+    llm_client.py         Thin OpenAI wrapper (sync + streaming)
+    prompts.py            Classifier system + user prompt template
+  agents/
+    portfolio_health.py   Implemented agent — concentration, perf, alpha, observations
+    risk_assessment.py    WIP on the feature branch — drawdown, beta, exposure
+    stub.py               "Not implemented" envelope for unbuilt agents
+    registry.py           agent name → streamer
+    disclaimer.py         Single source of truth for the regulatory disclaimer
+  market_data/
+    provider.py           MarketDataProvider Protocol; YFinance + Offline impls
+  session/
+    memory.py             Thread-safe in-memory store behind a Protocol
+tests/                    50 tests, 1 skipped (intentional WIP)
+fixtures/                 Provided gold sets, user profiles, conversations
+APPROACH.md               Long-form architectural write-up
+```
+
+---
+
+## Library choices
 
 | Library | Why |
 |---|---|
 | `fastapi` | Async ASGI, Pydantic validation, OpenAPI docs for free. |
-| `sse-starlette` | Path of least resistance for SSE; suggested in the scaffold. Handles ping/keepalive. |
+| `sse-starlette` | Path of least resistance for SSE; handles ping/keepalive. |
 | `pydantic` | The wire contract is types. Anything else is downstream cleanup. |
-| `openai` | The structured-output / streaming contract for `gpt-4.1`. |
-| `python-dotenv` | Deterministic env loading from `.env` in dev; honoured by `src/config.py`. |
+| `openai` | Structured-output / streaming for `gpt-4.1`. |
+| `python-dotenv` | Deterministic env loading; honoured by `src/config.py`. |
+| `yfinance` | Free, no key, easy to mock behind the Protocol. Right call for a take-home; a paid feed is the right call for production. |
 | `pytest`, `pytest-asyncio`, `pytest-mock` | Standard. |
 | `httpx` | TestClient + future async HTTP needs. |
-| `yfinance` | Free, no key, easy to mock behind the Protocol. The right call for a take-home; a paid feed is the right call for production. |
 
-`requirements.txt` is unchanged from the scaffold except for adding `yfinance>=0.2.40` (commented as a "suggested addition" in the scaffold) so the YFinance provider works out of the box.
-
----
-
-## What I'd do differently with another week
-
-- **Embedding-based pre-classifier**. Today the heuristic is hand-tuned regex. With another week I'd train a tiny embedding-based classifier on the gold set + paraphrases as a learned pre-classifier; the LLM falls back below a calibrated similarity threshold. Same architecture, better generalisation to unseen queries.
-- **Postgres-backed sessions**. The Protocol is in place; only the `InMemorySessionStore` is wired. Add a `PostgresSessionStore` with `asyncpg`, migrations via Alembic, and integration tests using Testcontainers.
-- **A second agent — Risk Assessment**. The same pattern as Portfolio Health (deterministic computation + plain-language render) extends naturally to drawdown / beta / VaR. Demoing two agents gives a clearer story for "extend the spine, don't rewrite".
-- **Observability**. OpenTelemetry tracing through the pipeline (one span per stage), counter metrics on safety blocks per category, latency histograms.
-- **Cost guardrails**. Per-tenant token budget; a hard cap that drops to `gpt-4o-mini` when the day's `gpt-4.1` budget is exhausted. The classifier already supports per-call model overrides.
+`requirements.txt` is the scaffold + `yfinance>=0.2.40` (commented as a "suggested addition" in the original; now actually used).
 
 ---
 
-## Defence video
+## Branches
 
-_To be uploaded — will cover: (1) the request-flow architecture above, (2) the heuristic-first classifier as the "non-obvious decision", (3) what I'd do with another week from the section above. Linked here when recorded._
+- **`main`** — the implemented spine. Six feature commits on top of the scaffold. All tests pass; no API key required.
+- **`feature/risk-assessment-agent`** — work-in-progress second agent. Demonstrates the registry pattern: a new agent module + computations + starter tests land independently of the spine. Drawdown, currency exposure, and a placeholder beta are wired; stress scenarios pending. Four commits.
+
+```bash
+git log --oneline main                                    # how the spine was built
+git log --oneline feature/risk-assessment-agent ^main      # the WIP agent
+```
 
 ---
 
-## Run the assignment's gold checks manually
+## What I'd do with another week
+
+1. **Embedding pre-classifier.** A small sentence-transformer with a calibrated similarity threshold against the gold set. Fires when the heuristic is uncertain; falls through to the LLM only when both disagree. Best path to robust generalisation on the hidden eval set.
+2. **Postgres session store.** The Protocol is in place; needs `asyncpg`, Alembic, and Testcontainers integration tests.
+3. **Finish risk_assessment.** The branch already has scaffold + drawdown + currency exposure + a beta proxy; needs stress scenarios, the streaming layer, and a real return-covariance beta (which means extending the market-data Protocol with a `price_series` method).
+4. **Observability.** OpenTelemetry per pipeline stage, counter metrics on safety blocks per category, latency histograms on the classifier.
+5. **Cost guardrails.** Per-tenant token budget; auto-degrade `gpt-4.1` → `gpt-4o-mini` when premium budget is exhausted. The classifier already takes a per-call model parameter.
+6. **Replace yfinance with a paid feed.** Polygon, IEX, or whatever the platform pays for. The Protocol means the swap is the implementation only.
+7. **A real evaluator.** I have 50 tests; I don't have a job that runs the gold sets continuously and posts a regression diff on PRs. That should be in place before the second agent ships, not after.
+
+---
+
+## What to look at first
+
+If you have ten minutes:
+
+1. [`src/pipeline.py`](src/pipeline.py) — the spine. Tells you how a request flows.
+2. [`src/safety/guard.py`](src/safety/guard.py) — the only thing standing between the system and a blocked legitimate query (or a passed harmful one).
+3. [`src/agents/portfolio_health.py`](src/agents/portfolio_health.py): `_observations` and `_build_response_for_empty` — where the novice-first design lives.
+4. `pytest tests/ -v` — test names double as a feature checklist.
+
+If you have an hour:
+
+5. [`src/classifier/heuristics.py`](src/classifier/heuristics.py) — the cascade order is the second-most-important architectural decision.
+6. [`APPROACH.md`](APPROACH.md) — the long-form engineering write-up: the bugs I hit during development, things I deliberately didn't do, and reading guides for the next engineer.
+7. The running server — `uvicorn src.app:app --reload`, then the `curl -N` from above. The streaming experience is the product.
+
+---
+
+## Run the gold checks manually
 
 ```bash
 # Safety guard against fixtures/test_queries/safety_pairs.json
-python -c "import json; from src.safety import check; \
-  data = json.load(open('fixtures/test_queries/safety_pairs.json'))['queries']; \
-  print(sum(1 for c in data if check(c['query']).blocked == c['should_block']), 'of', len(data))"
+python -c "
+import json
+from src.safety import check
+data = json.load(open('fixtures/test_queries/safety_pairs.json'))['queries']
+correct = sum(1 for c in data if check(c['query']).blocked == c['should_block'])
+print(f'{correct} / {len(data)} ({100*correct/len(data):.1f}%)')
+"
 
 # Classifier against fixtures/test_queries/intent_classification.json
-python -c "import json; from src.classifier import classify; \
-  data = json.load(open('fixtures/test_queries/intent_classification.json'))['queries']; \
-  print(sum(1 for c in data if classify(c['query']).agent == c['expected_agent']), 'of', len(data))"
+python -c "
+import json
+from src.classifier import classify
+data = json.load(open('fixtures/test_queries/intent_classification.json'))['queries']
+correct = sum(1 for c in data if classify(c['query']).agent == c['expected_agent'])
+print(f'{correct} / {len(data)} ({100*correct/len(data):.1f}%)')
+"
 ```
